@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <title>Plate Tectonics</title>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <script type="importmap">
+            {
+                "imports": {
+                    "twgl": "https://cdnjs.cloudflare.com/ajax/libs/twgl.js/4.19.5/twgl-full.module.min.js",
+                    "perlin-noise": "https://cdn.jsdelivr.net/npm/@chriscourses/perlin-noise@1.0.6/index.js"
+                }
+            }
+        </script>
+        <style>
+            body { margin: 0; }
+            #canvas {
+                width: 100vw;
+                height: 100vh;
+                display: block;
+            }
+            #canvas:focus { outline: none; }
+            #overlay {
+                position: absolute;
+                left: 10px;
+                top: 10px;
+                padding: 10px;
+                background-color: rgba(5, 5, 5, 0.7);
+                font-family: Verdana;
+                color: white;
+                font-size: 12px;
+            }
+        </style>
+    </head>
+    <body>
+        <canvas id="canvas" tabindex="0" width="1536" height="1024"></canvas>
+        <div id="overlay">
+            <div>XYZ: <span id="coords"></span></div>
+            <div>Mem: <span id="memory"></span></div>
+            <div>Generation: <span id="debug"></span></div>
+            <div>Clicked: <span id="clicked"></span></div>
+            <br>
+            <div>Equirectangular: <input type="checkbox" id="equirect" checked/></div>
+            <div>Jitter: <input type="range" id="jitter" min="0" max="0.1" step="0.001" value="0.025"/> <span id="jitterValue">0.025</span></div>
+            <br>
+            <div>Layer:
+                <select name="layer" id="layer">
+                    <option value="0">Plate IDs</option>
+                    <option value="1">Divergence</option>
+                    <option value="2">Plate IDs + Divergence</option>
+                    <option value="3">Heightmap</option>
+                    <option value="4">Plate Type</option>
+                    <option value="5" selected>Topographic</option>
+                </select>
+            </div>
+            <br>
+            <button id="save">Save as .png</button>
+        </div>
+        <script type="module">
+            // python -m http.server
+            let start = performance.now();
+            
+            import * as twgl from 'twgl'; // https://cdnjs.com/libraries/twgl.js/4.19.5
+            const m4 = twgl.m4;
+            const v3 = twgl.v3;
+            import { Hexasphere } from './hexasphere.js';
+
+            // ===== Setup Renderer =====
+
+            const canvas = document.getElementById("canvas");
+            const gl = canvas.getContext("webgl2");
+
+            gl.enable(gl.DEPTH_TEST);
+            gl.enable(gl.CULL_FACE);
+            gl.clearColor(0.031, 0.067, 0.133, 1.0);
+
+            let needsRender = true;
+            
+            let leftClick = false;
+            let mouseX = 0;
+            let mouseY = 0;
+
+            const globalUp = [0, 1, 0];
+
+            let camera = {
+                position: [0, 0, 2],
+                view: m4.lookAt([0, 0, 2], [0, 0, 0], globalUp),
+                projection: null,
+                r: 2,
+                target: [0, 0, 0],
+                FOV: 60 * Math.PI / 180,
+                aspect: canvas.clientWidth / canvas.clientHeight,
+                forward: [0, 0, -1],
+                right: [1, 0, 0],
+                up: [0, 1, 0]
+            };
+            // https://webgl2fundamentals.org/webgl/lessons/webgl-3d-camera.html
+            camera.view = m4.lookAt(camera.position, camera.target, globalUp);
+            m4.inverse(camera.view, camera.view);
+            camera.projection = m4.perspective(camera.FOV, camera.aspect, 0.01, 100);
+
+            window.addEventListener("resize", () => {
+                canvas.width = canvas.clientWidth;
+                canvas.height = canvas.clientHeight;
+                gl.viewport(0, 0, canvas.width, canvas.height);
+                camera.aspect = canvas.clientWidth / canvas.clientHeight;
+                camera.projection = m4.perspective(camera.FOV, camera.aspect, 0.01, 100);
+
+                needsRender = true;
+            });
+
+            canvas.addEventListener("mousedown", e => { if (e.button == 0) leftClick = true; } ); // If false, retain previous button state, don't overwrite
+            canvas.addEventListener("mouseup", e => { if (e.button == 0) leftClick = false; } );
+            canvas.addEventListener("mousemove", e => {
+                if (leftClick) {
+                    let deltaTheta = (e.clientY - mouseY) / canvas.clientHeight * Math.PI * 2;
+                    let deltaPhi = (e.clientX - mouseX) / canvas.clientWidth * Math.PI * 2;
+                    
+                    camera.r = v3.length(camera.position); // Distance from target
+                    let phi = Math.atan2(-camera.position[2], camera.position[0]) - deltaPhi; // Longitude
+                    let theta = Math.acos(camera.position[1] / camera.r) - deltaTheta; // Theta is colatitude :. use acos
+                    theta = Math.min(Math.max(theta, 1e-3), Math.PI - 1e-3);
+                    camera.position[0] = Math.sin(theta) * Math.cos(phi) * camera.r;
+                    camera.position[1] = Math.cos(theta) * camera.r;
+                    camera.position[2] = Math.sin(theta) * -Math.sin(phi) * camera.r; // Positive z points toward negative longitude
+                    m4.lookAt(camera.position, camera.target, globalUp, camera.view);
+                    m4.inverse(camera.view, camera.view);
+
+                    v3.subtract(camera.target, camera.position, camera.forward);
+                    v3.normalize(camera.forward, camera.forward);
+                    v3.cross(camera.forward, globalUp, camera.right);
+                    v3.normalize(camera.right, camera.right);
+                    v3.cross(camera.right, camera.forward, camera.up);
+
+                    if (!hexa.uniforms.equirect) needsRender = true;
+                }
+                mouseX = e.clientX;
+                mouseY = e.clientY;
+            });
+            canvas.addEventListener("wheel", e => {
+                let scaleFactor = (e.deltaY * 0.001 * camera.r + camera.r) / camera.r; // Slow down as you get closer to target
+                v3.mulScalar(camera.position, scaleFactor, camera.position);
+                camera.r *= scaleFactor;
+                m4.lookAt(camera.position, camera.target, globalUp, camera.view);
+                m4.inverse(camera.view, camera.view);
+
+                if (!hexa.uniforms.equirect) needsRender = true;
+            });
+            document.getElementById("equirect").addEventListener("change", e => {
+                hexa.uniforms.equirect = e.target.checked;
+                needsRender = true;
+            });
+            document.getElementById("jitter").addEventListener("change", e => {
+                hexa.uniforms.jitterScale = parseFloat(e.target.value);
+                needsRender = true;
+                document.getElementById("jitterValue").innerHTML = e.target.value;
+            });
+            document.getElementById("layer").addEventListener("change", e => {
+                hexa.uniforms.layer = e.target.value;
+                needsRender = true;
+            });
+            let needScreenshot = false;
+            const link = document.createElement("a");
+            document.getElementById("save").addEventListener("click", e => {
+                needsRender = true;
+                needScreenshot = true;
+            });
+
+            // ===== Raycasting =====
+
+            const hitpointProgramInfo = twgl.createProgramInfo(gl, [`#version 300 es
+                uniform mat4 u_view;
+                uniform mat4 u_projection;
+                uniform vec3 translation;
+                in vec3 position;
+                void main() {
+                    gl_Position = u_projection * u_view * vec4(position + translation, 1.0);
+                    gl_PointSize = 10.0;
+                }
+            `, `#version 300 es
+                precision mediump float;
+                out vec4 color;
+                void main() {
+                    color = vec4(1.0, 0.0, 1.0, 1.0);
+                }
+            `]);
+            const hitpointBufferInfo = twgl.createBufferInfoFromArrays(gl, { position: [0, 0, 0] });
+            const hitpointUniforms = { translation: [0, 0, 0] };
+
+            // Adapted from Inigo Quilez: https://iquilezles.org/articles/intersectors/
+            function unitSphereIntersection(ro, rd) { // Centered at origin, radius of one
+                let b = v3.dot(ro, rd);
+                let c = v3.dot(ro, ro) - 1;
+                let h = b * b - c;
+                if (c < 0) return -1;
+                if(h < 0) return -1; // no intersection
+                h = Math.sqrt(h);
+                return -b - h; // If t < 0, no intersection
+            }
+            canvas.addEventListener("mousedown", e => {
+                let sx = e.clientX / canvas.clientWidth * 2 - 1;
+                let sy = 1 - e.clientY / canvas.clientHeight * 2;
+
+                let tanFOV = Math.tan(camera.FOV / 2);
+                let px = sx * tanFOV * camera.aspect;
+                let py = sy * tanFOV;
+
+                let rx = camera.right[0] * px + camera.up[0] * py + camera.forward[0];
+                let ry = camera.right[1] * px + camera.up[1] * py + camera.forward[1];
+                let rz = camera.right[2] * px + camera.up[2] * py + camera.forward[2];
+
+                let rd = v3.normalize([rx, ry, rz]);
+
+                let t = unitSphereIntersection(camera.position, rd);
+                
+                if (!hexa.uniforms.equirect && t >= 0) {
+                    let hit = v3.add(camera.position, v3.mulScalar(rd, t));
+
+                    let maxDot = -1e9;
+                    let nearestPos = [0, 0, 0];
+                    let nearestID = 0;
+                    for (let i = 0; i < hexa.numCells; i++) {
+                        let cell = [
+                            hexa.vertices[i * 3],
+                            hexa.vertices[i * 3 + 1],
+                            hexa.vertices[i * 3 + 2]
+                        ];
+
+                        let dot = v3.dot(cell, hit);
+
+                        if (dot > maxDot) {
+                            maxDot = dot;
+                            nearestPos = cell;
+                            nearestID = i;
+                        }
+                    }
+                    v3.copy(nearestPos, hitpointUniforms.translation);
+
+                    document.getElementById("clicked").innerHTML = `[Cell ID: ${nearestID}, Plate ID: ${hexa.getBufferProperty(nearestID, hexa.plateIDs)}, Div: ${hexa.getBufferProperty(nearestID, hexa.divergence)}, Height: ${hexa.getBufferProperty(nearestID, hexa.heightmap)}]`;
+                
+                    needsRender = true;
+                }
+            });
+
+            // ===== Create object =====
+
+            const LOD = 5;
+            // const hexa = new Hexasphere(3);
+            // const hexa = new Hexasphere(4);
+            const hexa = new Hexasphere(LOD, 0.025, 20);
+            hexa.generatePlates();
+            hexa.generateHeightmap(0.8);
+            hexa.addGeometry(gl);
+            document.getElementById("debug").innerHTML = `[LOD: ${LOD}, Cells: ${hexa.numCells}, Plates: ${hexa.numPlates}]`;
+            
+            // ===== Render loop =====
+
+            let end = performance.now();
+            console.log("Time:", end - start, "ms");
+
+            function animate(now) {
+                document.getElementById("coords").innerHTML = `[${camera.position[0].toFixed(2)}, ${camera.position[1].toFixed(2)}, ${camera.position[2].toFixed(2)}], r: ${camera.r.toFixed(2)}`;
+                document.getElementById("memory").innerHTML = `[Verts: ${hexa.vertexBuffer.length / 3}, Tris: ${hexa.indexBuffer.length / 3}, Buffers (kB): ${hexa.totalMemory / 1000}]`;
+
+                if (needsRender) {
+                    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+                    if (needScreenshot) {
+                        let oldWidth = canvas.width;
+                        let oldHeight = canvas.height;
+                        canvas.width = 3600;
+                        canvas.height = 1800;
+                        gl.viewport(0, 0, 3600, 1800);
+                        camera.aspect = 2;
+                        camera.projection = m4.perspective(camera.FOV, camera.aspect, 0.01, 100);
+                        
+                        hexa.render(gl, camera.view, camera.projection);
+
+                        let url = canvas.toDataURL("image/png");
+                        link.setAttribute("download", "screenshot.png");
+                        link.setAttribute("href", url);
+                        link.click();
+
+                        canvas.width = oldWidth;
+                        canvas.height = oldHeight;
+                        gl.viewport(0, 0, canvas.width, canvas.height);
+                        camera.aspect = canvas.width / canvas.height;
+                        camera.projection = m4.perspective(camera.FOV, camera.aspect, 0.01, 100);
+                        URL.revokeObjectURL(url)
+
+                        needScreenshot = false;
+                    }
+                    else {
+                        hexa.render(gl, camera.view, camera.projection);
+                    
+                        hitpointUniforms.u_view = camera.view;
+                        hitpointUniforms.u_projection = camera.projection;
+
+                        gl.useProgram(hitpointProgramInfo.program);
+                        twgl.setBuffersAndAttributes(gl, hitpointProgramInfo, hitpointBufferInfo);
+                        twgl.setUniforms(hitpointProgramInfo, hitpointUniforms);
+                        gl.drawArrays(gl.POINTS, 0, hitpointBufferInfo.numElements); // For non-indexed geometry
+                        
+                        needsRender = false;
+                    }
+                }
+                requestAnimationFrame(animate);
+            }
+            requestAnimationFrame(animate);
+        </script>
+    </body>
+</html>
